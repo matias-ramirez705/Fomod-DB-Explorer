@@ -12,11 +12,18 @@ Features:
 - Search by mod name, step, group, or option name
 - Filter by selection state (Selected / Available / Deselected)
 - Filter by type pattern (Required / Recommended / Optional / NotUsable)
-- "Find patches for mod X": searches ALL options across ALL mods in the DB
-  for ones whose name contains the search term (case-insensitive)
+- Dependency Analyzer: checks every FOMOD option's required masters (.esp/.esm)
+  against the currently active plugins and reports missing/available/applied.
+- Patch Detector: reverse dependency check — for each active .esp, finds FOMOD
+  options that reference it as a master and were NOT selected at install time
+  (i.e. patches the user could now apply by reinstalling the FOMOD).
+- Backup tab: export/import the FOMOD install state (selected options, files,
+  masters, patch references) as a JSON file for re-applying after a reinstall.
 - Auto-detects fomod.db in multiple locations (cwd, basePath, pluginsPath)
-- Web server with dynamic port (8080-8089)
+- Web server with configurable port (default 9000; 8080-8089 when set to 0)
 - Internationalization (i18n) via JSON files in MO2's translations/ folder
+- In-memory DB cache keyed by (path, mtime, size) — avoids re-reading
+  fomod.db on every API call / polling refresh
 - No external dependencies (pure Python + embedded HTML)
 
 Requirements:
@@ -32,7 +39,8 @@ Installation:
 
 Supported languages (out of the box):
   - English (en) - default/fallback
-  - Spanish (es)
+  - Spanish (es), German (de), French (fr), Italian (it), Japanese (ja),
+    Korean (ko), Polish (pl), Portuguese (pt), Russian (ru), Chinese (zh)
   - More can be added by dropping fomod_db_explorer_<lang>.json into
     <MO2>/translations/.
 
@@ -61,6 +69,17 @@ from collections import defaultdict
 class FomodDbExplorer(mobase.IPluginTool):
     """MO2 plugin that displays FOMOD+ database contents in a web UI."""
 
+    # ==================== Version (single source of truth) ====================
+    # The displayed version in the footer comes from the translation JSON
+    # (key "footer.version") so users can edit it per language. This constant
+    # is only used for:
+    #   - mobase.VersionInfo() returned to MO2 for plugin metadata
+    #   - the built-in English fallback string shown when no translation loads
+    #   - the HTML fallback text inside <span data-i18n="footer.version">
+    # When bumping the version, update ONLY this constant and the
+    # "footer.version" key in translations/fomod_db_explorer_*.json.
+    VERSION: str = "3.2.0"
+
     # ==================== Lifecycle ====================
 
     def __init__(self):
@@ -77,6 +96,14 @@ class FomodDbExplorer(mobase.IPluginTool):
         self._httpd = None  # reference to the running TCPServer (so we can shut it down)
         self._last_heartbeat: Optional[datetime] = None  # last time the browser said "I'm still here"
         self._heartbeat_monitor_thread: Optional[threading.Thread] = None
+        # DB cache: avoid re-reading + re-parsing fomod.db on every API call.
+        # Cache key is (path, mtime, st_size). If either changes, we re-read.
+        self._db_cache: Optional[List[Dict[str, Any]]] = None
+        self._db_cache_key: Optional[tuple] = None
+        # Lock for read-modify-write operations on JSON state files
+        # (comments.json, checkbox_state.json). Prevents lost updates when
+        # two HTTP requests arrive concurrently.
+        self._state_file_lock = threading.Lock()
 
     def _get_setting(self, key: str, default: Any = None) -> Any:
         """Read a plugin setting from MO2's plugin settings store.
@@ -234,6 +261,85 @@ class FomodDbExplorer(mobase.IPluginTool):
             return False
         return True
 
+    @staticmethod
+    def _strip_meta_quotes(value: Optional[str]) -> str:
+        """Strip whitespace and surrounding double quotes from a ConfigParser value.
+
+        MO2's QSettings writes .ini values as `key="value"` (with literal double
+        quotes around the value). Python's configparser does NOT strip these
+        quotes — `cfg[section]['key']` returns the string `"value"` (with the
+        quotes as part of the string). This breaks every place that uses the
+        raw value as a path component or profile name.
+
+        This helper normalizes:
+            '"MyProfile"' → 'MyProfile'
+            '  "MyProfile"  ' → 'MyProfile'
+            'MyProfile' → 'MyProfile' (no quotes, no change)
+            None → '' (safe default)
+
+        Single quotes are NOT stripped — MO2 never writes them, and stripping
+        them would corrupt values that legitimately start/end with `'`.
+        """
+        if not value or not isinstance(value, str):
+            return ''
+        v = value.strip()
+        # Strip one layer of surrounding double quotes (MO2 only writes one)
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1].strip()
+        return v
+
+    def _get_profile_dir(self) -> Optional[Path]:
+        """Return the active profile directory as a Path.
+
+        Preferred source: `organizer.profile().absolutePath()` — this respects
+        users who have customized their profile location via MO2's Settings →
+        Paths (where profiles/ may live outside basePath()).
+
+        Fallback: `basePath() / "profiles" / <profile_name>` — used when the
+        organizer.profile() API is unavailable (older MO2 or partial stub).
+
+        Returns None if neither method can produce a valid path.
+        """
+        # 1. Preferred API
+        try:
+            prof = self._organizer.profile()
+            if prof is not None:
+                p = prof.absolutePath()
+                if p:
+                    return Path(p)
+        except (AttributeError, TypeError, Exception) as e:
+            self._debug_log(f"[PROFILE] organizer.profile().absolutePath() failed: {e}")
+        # 2. Fallback: basePath() / "profiles" / <name>
+        try:
+            base = Path(self._organizer.basePath())
+            profile_name = ''
+            try:
+                profile_name = self._organizer.profileName() or ''
+            except Exception:
+                pass
+            if not profile_name:
+                # Try ModOrganizer.ini
+                ini_path = base / "ModOrganizer.ini"
+                if ini_path.exists():
+                    import configparser
+                    cfg = configparser.ConfigParser()
+                    try:
+                        cfg.read(ini_path, encoding='utf-8')
+                    except UnicodeDecodeError:
+                        cfg.read(ini_path, encoding='cp1252')
+                    for section in ('Settings', 'General'):
+                        if section in cfg and 'selected_profile' in cfg[section]:
+                            profile_name = Path(self._strip_meta_quotes(cfg[section]['selected_profile'])).name
+                            break
+                        if section in cfg and 'profile' in cfg[section]:
+                            profile_name = Path(self._strip_meta_quotes(cfg[section]['profile'])).name
+                            break
+            if profile_name:
+                return base / "profiles" / profile_name
+        except Exception as e:
+            self._debug_log(f"[PROFILE] basePath fallback failed: {e}")
+        return None
+
     def _detect_language(self) -> str:
         """Detecta el idioma preferido del usuario.
 
@@ -301,7 +407,7 @@ class FomodDbExplorer(mobase.IPluginTool):
                         for key in ('language', 'locale', 'Language', 'Locale'):
                             if key not in cfg[section]:
                                 continue
-                            raw_val = cfg[section][key].strip()
+                            raw_val = self._strip_meta_quotes(cfg[section][key])
                             if not raw_val:
                                 continue
                             lang = self._normalize_language_code(raw_val)
@@ -454,12 +560,7 @@ class FomodDbExplorer(mobase.IPluginTool):
             "app.title": "FOMOD DB Explorer",
             "app.subtitle": "Browse all FOMOD mods and their options from the FOMOD+ database",
             "tab.browse": "Browse Mods",
-            "tab.patches": "Find Patches",
-            "search.placeholder": "Search mod names, steps, groups, options...",
             "search.mod_name": "Mod name...",
-            "search.step": "Step...",
-            "search.group": "Group...",
-            "search.option": "Option name...",
             "search.esp_req": "Search by required .esp/.esm filename (e.g. 'reverb', 'skyui')...",
             "sort.name_az": "Name A-Z",
             "sort.name_za": "Name Z-A",
@@ -477,15 +578,6 @@ class FomodDbExplorer(mobase.IPluginTool):
             "btn.expand_all": "Expand All",
             "btn.collapse_all": "Collapse All",
             "btn.reload_db": "Reload DB",
-            "btn.find_patches": "Find Patches",
-            "patches.search.placeholder": "Type a mod name (e.g. 'SkyUI', 'AI Overhaul') to find patches across ALL FOMODs...",
-            "patches.empty.title": "Find patches across all FOMOD mods",
-            "patches.empty.body": "Type a mod name above and click \"Find Patches\" to search every option in every FOMOD in the database. Useful for checking which FOMODs have a compatibility patch for a specific mod.",
-            "patches.results.summary": "Found {total} matching options in {mods} FOMOD mods for query \"{query}\"",
-            "patches.no_matches.title": "No matches found",
-            "patches.no_matches.body": "No options found containing \"{query}\" in any FOMOD.",
-            "patches.matching_options": "{count} matching option{s}",
-            "patches.type_query": "Type a search term first.",
             "stats.mods_in_db": "Mods in DB",
             "stats.total_options": "Total Options",
             "stats.selected": "Selected",
@@ -498,7 +590,6 @@ class FomodDbExplorer(mobase.IPluginTool):
             "empty.no_matches.body": "No mods match your filters.",
             "empty.error.title": "Error loading data",
             "loading": "Loading FOMOD database...",
-            "searching": "Searching {count} mods...",
             "mod.options_count": "{count} opts",
             "mod.nexus_id": "Nexus #{id}",
             "step.options_count": "{count} options",
@@ -510,9 +601,8 @@ class FomodDbExplorer(mobase.IPluginTool):
             "alert.reload_success": "DB reloaded.\n\nFile: {file}\nMods: {mods}\nOptions: {options}",
             "alert.reload_failed": "Reload failed: {error}",
             "alert.db_not_found": "NOT FOUND",
-            "footer.version": "FOMOD DB Explorer v3.1.3",
+            "footer.version": f"FOMOD DB Explorer v{FomodDbExplorer.VERSION}",
             "footer.reads_db": "Reads fomod.db created by FOMOD+",
-            "footer.db_file": "DB file: {file}",
             "footer.profile": "Profile:",
             "footer.not_found": "DB file not found",
             "footer.autorefresh_on": "▶ Auto-refresh: ON",
@@ -520,8 +610,6 @@ class FomodDbExplorer(mobase.IPluginTool):
             "footer.autorefresh_paused": "⏸ Auto-refresh paused (active)",
             "footer.autorefresh_tooltip": "Click to toggle auto-refresh on/off",
             "footer.credits": "FOMOD DB Explorer - a companion tool for FOMOD+",
-            "alert.search_failed": "Search failed: {error}",
-            "alert.empty_data": "No data loaded",
 
             # Dependency Analyzer tab
             "tab.deps": "Dependency Analyzer",
@@ -533,7 +621,6 @@ class FomodDbExplorer(mobase.IPluginTool):
             "deps.filter.missing": "❌ Only missing masters",
             "deps.filter.selected_ok": "✅ Only applied (selected + OK)",
             "deps.filter.unselected_ok": "⚠️ Only available to apply",
-            "deps.filter.ok": "Only all-OK masters",
             "deps.unified.title": "FOMOD Options with Dependencies",
             "deps.unified.description": "Each option below requires plugin files (.esp/.esm) as masters. Status: ❌ missing masters (can't use), ✅ selected + all masters active (already applied), ⚠️ not selected + all masters active (reinstall to apply).",
             "deps.description": "Checks FOMOD options' masters against your active plugins",
@@ -550,14 +637,10 @@ class FomodDbExplorer(mobase.IPluginTool):
             "deps.graph.stats": "{mods} mods in graph, {edges} dependency edges",
             "deps.graph.dependents": "dependents",
             "deps.missing.title": "Options with Missing Dependencies",
-            "deps.missing.description": "These FOMOD options require plugin files (.esp/.esm) that are NOT currently active in your load order. If you select these options, they won't work correctly.",
-            "deps.missing.options": "options",
             "deps.missing.masters": "Missing masters",
             "deps.present.masters": "Active masters",
             "deps.all_ok.title": "All Dependencies Satisfied",
             "deps.all_ok.body": "Every FOMOD option that has masters has all of them active in your load order. Nothing is missing!",
-            "deps.unselected.title": "Unselected patches with all masters active",
-            "deps.unselected.description": "These FOMOD options have ALL their required masters active in your load order, but you didn't select them when you installed the FOMOD. You should reinstall the FOMOD to apply these patches.",
             "deps.unselected.reinstall_suggested": "⚠ All masters are active — reinstall the FOMOD to select this patch",
             "deps.comment.prompt": "Enter a comment for this option (empty to remove):",
             "deps.comment.save_failed": "Failed to save comment",
@@ -645,11 +728,23 @@ class FomodDbExplorer(mobase.IPluginTool):
         return "Browse the FOMOD+ database (fomod.db) with a searchable, collapsible web UI."
 
     def version(self) -> mobase.VersionInfo:
-        # VersionInfo(major, minor, patch) — sin release_type para máxima compatibilidad
+        # Derive VersionInfo from the VERSION class constant so there is a
+        # single source of truth. Format expected: "major.minor.patch" (+optional ".build").
+        parts = self.VERSION.split('.')
         try:
-            return mobase.VersionInfo(3, 1, 3)
-        except Exception:
-            return mobase.VersionInfo(3, 1, 3, 0)
+            major = int(parts[0]) if len(parts) > 0 else 0
+            minor = int(parts[1]) if len(parts) > 1 else 0
+            patch = int(parts[2]) if len(parts) > 2 else 0
+            try:
+                return mobase.VersionInfo(major, minor, patch)
+            except Exception:
+                return mobase.VersionInfo(major, minor, patch, 0)
+        except (ValueError, IndexError):
+            # Fallback if VERSION is malformed
+            try:
+                return mobase.VersionInfo(3, 2, 0)
+            except Exception:
+                return mobase.VersionInfo(3, 2, 0, 0)
 
     def settings(self) -> List[mobase.PluginSetting]:
         return [
@@ -877,26 +972,63 @@ class FomodDbExplorer(mobase.IPluginTool):
 
     def _load_db(self) -> List[Dict[str, Any]]:
         """Load and return the fomod.db contents as a list of mod dicts.
-        Returns an empty list if the DB can't be read."""
+        Returns an empty list if the DB can't be read.
+
+        Uses an in-memory cache keyed by (path, mtime, st_size) so that
+        repeated calls within the same request (or polling auto-refresh)
+        don't re-read and re-parse the file. The cache is invalidated
+        automatically if the file's mtime or size changes, and can be
+        force-invalidated via _invalidate_db_cache() (e.g. after /reload).
+        """
         if self._db_path is None:
             self._db_path = self._find_db_path()
         if self._db_path is None or not self._db_path.exists():
+            # DB missing → clear cache and return empty
+            self._db_cache = None
+            self._db_cache_key = None
             return []
         try:
+            stat = self._db_path.stat()
+            cache_key = (str(self._db_path), stat.st_mtime, stat.st_size)
+            if self._db_cache is not None and self._db_cache_key == cache_key:
+                # Cache hit — return the cached list
+                return self._db_cache
+            # Cache miss — read and parse
             with open(self._db_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if not isinstance(data, list):
+                # Schema mismatch — don't cache, return empty
+                self._debug_log("[DB_LOAD] WARNING: fomod.db is not a JSON list — wrong schema?")
+                self._db_cache = None
+                self._db_cache_key = None
                 return []
+            self._db_cache = data
+            self._db_cache_key = cache_key
             return data
         except Exception as e:
             self._debug_log(f"[DB_LOAD] EXCEPTION: {e}")
+            self._db_cache = None
+            self._db_cache_key = None
             return []
 
-    def _get_db_summary(self) -> Dict[str, Any]:
+    def _invalidate_db_cache(self) -> None:
+        """Force the next _load_db() call to re-read fomod.db from disk.
+        Called from /reload and after any operation that may have changed
+        the DB (install, reinstall, profile switch)."""
+        self._db_cache = None
+        self._db_cache_key = None
+        self._debug_log("[DB_CACHE] invalidated")
+
+    def _get_db_summary(self, data: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Return a summary dict with stats for the UI header.
         NOTE: For privacy / Nexus distribution, we do NOT expose the full path
-        of the DB file. We only expose the filename (e.g. 'fomod.db')."""
-        data = self._load_db()
+        of the DB file. We only expose the filename (e.g. 'fomod.db').
+
+        Optional `data` parameter: if the caller already has the loaded DB
+        (e.g. _get_data_json), pass it here to avoid a second _load_db() call.
+        """
+        if data is None:
+            data = self._load_db()
         total_options = 0
         state_counts = {"Selected": 0, "Available": 0, "Deselected": 0, "Other": 0}
         type_counts = defaultdict(int)
@@ -1110,13 +1242,18 @@ class FomodDbExplorer(mobase.IPluginTool):
                         cfg.read(ini_path, encoding='utf-8')
                         for section in ['Settings', 'General']:
                             if section in cfg and 'selected_profile' in cfg[section]:
-                                profile_name = Path(cfg[section]['selected_profile']).name
+                                profile_name = Path(self._strip_meta_quotes(cfg[section]['selected_profile'])).name
                                 break
                 except Exception:
                     pass
 
             if profile_name:
-                loadorder_path = base / "profiles" / profile_name / "loadorder.txt"
+                # Try the new MO2 API first; fall back to basePath/profiles/<name>
+                prof_dir = self._get_profile_dir()
+                if prof_dir is not None:
+                    loadorder_path = prof_dir / "loadorder.txt"
+                else:
+                    loadorder_path = base / "profiles" / profile_name / "loadorder.txt"
                 if loadorder_path.exists():
                     esm_esl_added = 0
                     with open(loadorder_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -1197,13 +1334,13 @@ class FomodDbExplorer(mobase.IPluginTool):
                         cfg.read(ini_path, encoding='utf-8')
                         for section in ['Settings', 'General']:
                             if section in cfg and 'selected_profile' in cfg[section]:
-                                profile_name = cfg[section]['selected_profile'].strip()
+                                profile_name = self._strip_meta_quotes(cfg[section]['selected_profile'])
                                 # Profile is sometimes stored as a path or just the name
                                 profile_name = Path(profile_name).name
                                 self._debug_log(f"[DEP_ANALYZE] Method 2a: profile from INI = '{profile_name}'")
                                 break
                             if section in cfg and 'profile' in cfg[section]:
-                                profile_name = cfg[section]['profile'].strip()
+                                profile_name = self._strip_meta_quotes(cfg[section]['profile'])
                                 profile_name = Path(profile_name).name
                                 self._debug_log(f"[DEP_ANALYZE] Method 2a: profile from INI = '{profile_name}'")
                                 break
@@ -1213,9 +1350,12 @@ class FomodDbExplorer(mobase.IPluginTool):
             if not profile_name:
                 self._debug_log("[DEP_ANALYZE] Method 2a: Could not determine active profile name")
             else:
-                # Try the plugins.txt file in the profile directory
-                profile_dir = base / "profiles" / profile_name
-                plugins_txt = profile_dir / "plugins.txt"
+                # Try the plugins.txt file in the profile directory.
+                # Prefer the new MO2 profile API; fall back to basePath/profiles/<name>.
+                prof_dir = self._get_profile_dir()
+                if prof_dir is None:
+                    prof_dir = base / "profiles" / profile_name
+                plugins_txt = prof_dir / "plugins.txt"
                 self._debug_log(f"[DEP_ANALYZE] Method 2b: looking for {plugins_txt}")
                 if plugins_txt.exists():
                     sample_lines = []
@@ -1321,12 +1461,17 @@ class FomodDbExplorer(mobase.IPluginTool):
                         cfg.read(ini_path, encoding='utf-8')
                         for section in ['Settings', 'General']:
                             if section in cfg and 'selected_profile' in cfg[section]:
-                                profile_name = Path(cfg[section]['selected_profile']).name
+                                profile_name = Path(self._strip_meta_quotes(cfg[section]['selected_profile'])).name
                                 break
                 except Exception:
                     pass
             if profile_name:
-                loadorder = base / "profiles" / profile_name / "loadorder.txt"
+                # Prefer the new MO2 profile API; fall back to basePath/profiles/<name>
+                prof_dir = self._get_profile_dir()
+                if prof_dir is not None:
+                    loadorder = prof_dir / "loadorder.txt"
+                else:
+                    loadorder = base / "profiles" / profile_name / "loadorder.txt"
                 if loadorder.exists():
                     with open(loadorder, 'r', encoding='utf-8', errors='ignore') as f:
                         for line in f:
@@ -1745,13 +1890,18 @@ class FomodDbExplorer(mobase.IPluginTool):
                         cfg.read(ini_path, encoding='utf-8')
                         for section in ['Settings', 'General']:
                             if section in cfg and 'selected_profile' in cfg[section]:
-                                profile_name = Path(cfg[section]['selected_profile']).name
+                                profile_name = Path(self._strip_meta_quotes(cfg[section]['selected_profile'])).name
                                 break
                 except Exception:
                     pass
             if not profile_name:
                 return None
-            comments_dir = base / "profiles" / profile_name / "FOMOD DB Explorer"
+            # Prefer the new MO2 profile API; fall back to basePath/profiles/<name>
+            prof_dir = self._get_profile_dir()
+            if prof_dir is not None:
+                comments_dir = prof_dir / "FOMOD DB Explorer"
+            else:
+                comments_dir = base / "profiles" / profile_name / "FOMOD DB Explorer"
             comments_dir.mkdir(parents=True, exist_ok=True)
             return comments_dir / "comments.json"
         except Exception as e:
@@ -1777,19 +1927,24 @@ class FomodDbExplorer(mobase.IPluginTool):
     def _save_comment(self, mod_name: str, option_name: str, comment: str) -> bool:
         """Save or update a single comment. Empty comment deletes the entry.
         Key format: '{mod_name}::{option_name}'
+
+        Acquires self._state_file_lock to prevent lost updates when two
+        HTTP requests arrive concurrently (e.g. user clicks two different
+        options' comment buttons in quick succession).
         """
         try:
             comments_path = self._get_comments_path()
             if comments_path is None:
                 return False
-            comments = self._load_comments()
-            key = f"{mod_name}::{option_name}"
-            if comment and comment.strip():
-                comments[key] = comment.strip()
-            else:
-                comments.pop(key, None)
-            with open(comments_path, 'w', encoding='utf-8') as f:
-                json.dump(comments, f, indent=2, ensure_ascii=False)
+            with self._state_file_lock:
+                comments = self._load_comments()
+                key = f"{mod_name}::{option_name}"
+                if comment and comment.strip():
+                    comments[key] = comment.strip()
+                else:
+                    comments.pop(key, None)
+                with open(comments_path, 'w', encoding='utf-8') as f:
+                    json.dump(comments, f, indent=2, ensure_ascii=False)
             self._debug_log(f"[COMMENTS] Saved comment for '{key}': '{comment[:50]}'")
             return True
         except Exception as e:
@@ -1813,11 +1968,16 @@ class FomodDbExplorer(mobase.IPluginTool):
                         cfg.read(ini, encoding='utf-8')
                         for s in ['Settings', 'General']:
                             if s in cfg and 'selected_profile' in cfg[s]:
-                                pn = Path(cfg[s]['selected_profile']).name
+                                pn = Path(self._strip_meta_quotes(cfg[s]['selected_profile'])).name
                                 break
                 except Exception: pass
             if not pn: return None
-            d = base / "profiles" / pn / "FOMOD DB Explorer"
+            # Prefer the new MO2 profile API; fall back to basePath/profiles/<name>
+            prof_dir = self._get_profile_dir()
+            if prof_dir is not None:
+                d = prof_dir / "FOMOD DB Explorer"
+            else:
+                d = base / "profiles" / pn / "FOMOD DB Explorer"
             d.mkdir(parents=True, exist_ok=True)
             return d
         except Exception:
@@ -1877,9 +2037,13 @@ class FomodDbExplorer(mobase.IPluginTool):
         except Exception: return False
 
     def _toggle_mod_installed(self, mod_name, installed):
-        state = self._load_checkbox_state()
-        state[mod_name] = installed
-        return self._save_checkbox_state(state)
+        """Atomically toggle the 'installed' flag for a mod in checkbox_state.json.
+        Acquires self._state_file_lock to prevent lost updates when two
+        HTTP requests arrive concurrently."""
+        with self._state_file_lock:
+            state = self._load_checkbox_state()
+            state[mod_name] = installed
+            return self._save_checkbox_state(state)
 
     # ==================== Web server ====================
 
@@ -2143,6 +2307,7 @@ class FomodDbExplorer(mobase.IPluginTool):
                 if path_only.startswith('/reload'):
                     # Force re-detection of the DB path and reload
                     plugin_self._db_path = plugin_self._find_db_path()
+                    plugin_self._invalidate_db_cache()
                     summary = plugin_self._get_db_summary()
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json; charset=utf-8')
@@ -2188,10 +2353,13 @@ class FomodDbExplorer(mobase.IPluginTool):
                     mn = qs.get('mod', [''])[0]
                     inst = qs.get('installed', ['false'])[0].lower() == 'true'
                     ok = plugin_self._toggle_mod_installed(mn, inst)
+                    body = json.dumps({'success': ok}).encode('utf-8')
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
-                    self.wfile.write(json.dumps({'success': ok}).encode('utf-8'))
+                    self.wfile.write(body)
                     return
 
                 if path_only.startswith('/load_checkbox_state.json'):
@@ -2260,9 +2428,11 @@ class FomodDbExplorer(mobase.IPluginTool):
         return Handler
 
     def _get_data_json(self) -> str:
-        """Return the full DB contents plus a summary, for the UI to consume."""
+        """Return the full DB contents plus a summary, for the UI to consume.
+        Loads the DB only once and reuses it for the summary, instead of
+        calling _load_db() twice (which would re-read + re-parse the file)."""
         data = self._load_db()
-        summary = self._get_db_summary()
+        summary = self._get_db_summary(data)
         return json.dumps({
             'mods': data,
             'summary': summary,
@@ -2271,12 +2441,18 @@ class FomodDbExplorer(mobase.IPluginTool):
     # ==================== HTML / JS / CSS ====================
 
     def _get_html(self) -> str:
+        # Replace placeholders before serving:
+        #   __LANG__    → detected MO2 language code (en, es, de, fr, it, ja, ko, pl, pt, ru, zh)
+        #                 prevents Chrome's "translate this page?" popup for non-English users
+        #   __VERSION__ → current plugin version (matches footer.version in translation JSON)
         return '''<!DOCTYPE html>
-<html lang="en">
+<html lang="__LANG__" translate="no">
 <head>
 <meta charset="UTF-8">
 <title>FOMOD DB Explorer</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="google" content="notranslate">
+    <meta http-equiv="Content-Language" content="__LANG__">
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 :root {
@@ -2648,7 +2824,7 @@ button.gray { background: var(--gray); border-color: var(--gray); color: white; 
   <div class="header">
     <h1>📦 <span data-i18n="app.title">FOMOD DB Explorer</span> <span style="font-size: 13px; font-weight: 400; color: var(--text-dim);" data-i18n="app.subtitle">Browse all FOMOD mods and their options from the FOMOD+ database</span></h1>
     <div class="status-bar" style="border: none; padding: 0; margin: 0; background: transparent;">
-      <span class="status-item version"><span data-i18n="footer.version">FOMOD DB Explorer v3.1.3</span></span>
+      <span class="status-item version"><span data-i18n="footer.version">FOMOD DB Explorer v__VERSION__</span></span>
       <span class="status-divider"></span>
       <span class="status-item">
         <span data-i18n="footer.profile">Profile:</span> <span id="profileName">...</span>
@@ -3253,7 +3429,14 @@ function renderMods() {
 }
 
 function escapeAttr(s) {
-  return String(s).replace(/'/g, "\\\\'").replace(/"/g, '&quot;');
+  // Escape backslash FIRST (so we don't double-escape the backslashes we add
+  // for the quote escapes), then single quote, then double quote.
+  // Without the backslash escape, a mod name containing a backslash would
+  // break the onclick="toggleMod('...')" handler.
+  return String(s)
+    .replace(/\\\\/g, '\\\\\\\\')
+    .replace(/'/g, "\\\\'")
+    .replace(/"/g, '&quot;');
 }
 
 function toggleMod(id) {
@@ -4157,7 +4340,7 @@ smartAutoRefresh();
 })();
 </script>
 </body>
-</html>'''
+</html>'''.replace('__LANG__', self._language or 'en').replace('__VERSION__', self.VERSION)
 
 
 def createPlugin() -> mobase.IPluginTool:
